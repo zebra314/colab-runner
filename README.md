@@ -22,13 +22,6 @@ sequence = [
 ]
 ```
 
-Optional override config (e.g. `configs/exp_a.toml`, inherits defaults from `colab.toml`):
-
-```toml
-session = "my-exp-a"
-sequence = [["scripts/train_a.py"]]
-```
-
 ## Usage
 
 ```bash
@@ -44,4 +37,19 @@ uv run colab-runner run -c configs/exp_a.toml
 uv run colab-runner start
 uv run colab-runner ssh
 uv run colab-runner stop
+```
+
+## Optional
+
+Override config (e.g. `configs/exp_a.toml`, inherits defaults from `colab.toml`):
+
+```toml
+session = "my-exp-a"
+sequence = [["scripts/train_a.py"]]
+```
+
+Discord notifications (`.env` in project root):
+
+```dotenv
+DISCORD_WEBHOOK_URL=https://discord.com/api/webhooks/...
 ```
