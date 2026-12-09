@@ -16,6 +16,7 @@ gpu = "A100"
 timeout = 72000
 retry = 60
 include = ["data", "src"]
+outputs = ["results", "checkpoints"]
 sequence = [
     ["scripts/train_a.py", "scripts/train_b.py"],
     ["scripts/evaluate.py"],

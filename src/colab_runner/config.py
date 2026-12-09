@@ -30,6 +30,7 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "retry",
         "include",
         "exclude",
+        "outputs",
         "sequence",
         "uv_sync_args",
     }
@@ -47,6 +48,7 @@ class RunnerConfig:
     retry: int = 60
     include: list[str] = field(default_factory=list)
     exclude: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
+    outputs: list[str] = field(default_factory=list)
     sequence: list[list[str]] = field(default_factory=list)
     uv_sync_args: list[str] = field(default_factory=list)
 
@@ -71,6 +73,29 @@ def _normalize_str_list(raw: Any, key: str) -> list[str]:
     if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
         raise ValueError(f"'{key}' must be a list of strings.")
     return list(raw)
+
+
+def _normalize_outputs(raw: Any) -> list[str]:
+    items = _normalize_str_list(raw, "outputs")
+    if not items:
+        raise ValueError("'outputs' must not be empty.")
+    normalized: list[str] = []
+    for item in items:
+        raw_item = item.strip()
+        if Path(raw_item).is_absolute():
+            raise ValueError(
+                f"Invalid path in 'outputs': {item!r} "
+                "(must be a relative path inside project root)."
+            )
+        clean = raw_item.rstrip("/")
+        path = Path(clean)
+        if not clean or clean == "." or ".." in path.parts:
+            raise ValueError(
+                f"Invalid path in 'outputs': {item!r} "
+                "(must be a relative path inside project root)."
+            )
+        normalized.append(path.as_posix())
+    return list(dict.fromkeys(normalized))
 
 
 def _normalize_sequence(raw: Any) -> list[list[str]]:
@@ -157,6 +182,13 @@ def load_project_config(
     if target_config_path != default_config_path:
         colab_cfg.update(_load_toml_config(target_config_path))
 
+    if "outputs" not in colab_cfg:
+        raise ValueError(
+            f"Missing required key 'outputs' in {target_config_path} "
+            '(e.g. outputs = ["results"]).'
+        )
+    outputs = _normalize_outputs(colab_cfg["outputs"])
+
     if "include" in colab_cfg:
         include = _normalize_str_list(colab_cfg["include"], "include")
     elif (root / "src").exists():
@@ -165,7 +197,7 @@ def load_project_config(
         include = []
 
     extra_excludes = _normalize_str_list(colab_cfg.get("exclude", []), "exclude")
-    exclude = list(dict.fromkeys([*DEFAULT_EXCLUDES, *extra_excludes]))
+    exclude = list(dict.fromkeys([*DEFAULT_EXCLUDES, *outputs, *extra_excludes]))
     uv_sync_args = _normalize_str_list(colab_cfg.get("uv_sync_args", []), "uv_sync_args")
 
     if target_config_path != default_config_path:
@@ -183,6 +215,7 @@ def load_project_config(
         retry=int(colab_cfg.get("retry", 60)),
         include=include,
         exclude=exclude,
+        outputs=outputs,
         sequence=_normalize_sequence(colab_cfg.get("sequence", [])),
         uv_sync_args=uv_sync_args,
     )

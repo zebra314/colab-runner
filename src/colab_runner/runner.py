@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 
 from .config import RunnerConfig
 from .discord import notify_discord
@@ -103,6 +104,8 @@ def _is_excluded(rel_posix: str, patterns: list[str]) -> bool:
         clean = pat.rstrip("/")
         if fnmatch.fnmatch(rel_posix, clean):
             return True
+        if "/" in clean and rel_posix.startswith(f"{clean}/"):
+            return True
         if any(fnmatch.fnmatch(part, clean) for part in parts):
             return True
     return False
@@ -126,6 +129,21 @@ def build_package_archive(cfg: RunnerConfig, archive_path: Path) -> list[str]:
     candidates: list[str] = ["pyproject.toml"]
     if (root / "uv.lock").is_file():
         candidates.append("uv.lock")
+    if (root / "README.md").is_file():
+        candidates.append("README.md")
+    pyproject_data = tomllib.loads(
+        (root / "pyproject.toml").read_text(encoding="utf-8")
+    )
+    readme_entry = pyproject_data.get("project", {}).get("readme")
+    readme_rel = (
+        readme_entry
+        if isinstance(readme_entry, str)
+        else readme_entry.get("file")
+        if isinstance(readme_entry, dict)
+        else None
+    )
+    if isinstance(readme_rel, str) and (root / readme_rel).is_file():
+        candidates.append(readme_rel)
     for inc in cfg.include:
         if not (root / inc).exists():
             raise FileNotFoundError(f"Included path not found: {root / inc}")
@@ -161,7 +179,7 @@ def _render_remote_payload(
 ) -> str:
     remote_root = f"/content/{cfg.project_slug}"
     remote_tar = f"/content/{Path(remote_tar_rel).name}"
-    output_dir = "/content/results"
+    staging_dir = "/content/_colab_runner_results"
     archive_name = f"{cfg.session}-{run_id}"
 
     return f"""import os
@@ -191,11 +209,20 @@ subprocess.run(
     check=True,
 )
 
+outputs = {cfg.outputs!r}
+for rel_out in outputs:
+    out_path = root / rel_out
+    if out_path.suffix:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        out_path.mkdir(parents=True, exist_ok=True)
+
 stages = {cfg.sequence!r}
-output = Path({output_dir!r})
-if output.exists():
-    shutil.rmtree(output)
-output.mkdir(parents=True, exist_ok=True)
+staging = Path({staging_dir!r})
+if staging.exists():
+    shutil.rmtree(staging)
+staging.mkdir(parents=True, exist_ok=True)
+log_path = staging / "run.log"
 
 def run_scripts(targets, log):
     runs = []
@@ -220,7 +247,7 @@ def run_scripts(targets, log):
 
 failed = []
 try:
-    with open(output / "run.log", "w", encoding="utf-8") as log:
+    with open(log_path, "w", encoding="utf-8") as log:
         for stage in stages:
             results = run_scripts(stage, log)
             failed.extend(target for target, code in results.items() if code != 0)
@@ -229,9 +256,15 @@ try:
         status_msg = f"Failed scripts: {{failed}}" if failed else "All scripts completed successfully."
         print(status_msg, file=log, flush=True)
 finally:
-    archive_path = Path("/content/{archive_name}.tar.gz")
+    archive_name = {archive_name!r}
+    archive_path = Path(f"/content/{{archive_name}}.tar.gz")
     with tarfile.open(archive_path, "w:gz") as archive:
-        archive.add(output, arcname={archive_name!r})
+        if log_path.is_file():
+            archive.add(log_path, arcname=f"{{archive_name}}/run.log")
+        for rel_out in outputs:
+            out_path = root / rel_out
+            if out_path.exists():
+                archive.add(out_path, arcname=f"{{archive_name}}/{{rel_out}}")
 
 if failed:
     raise RuntimeError(f"Experiment failed: {{failed}}")
@@ -261,6 +294,7 @@ def run_experiment(cfg: RunnerConfig, dry_run: bool = False) -> int:
                         "timeout": cfg.timeout,
                         "retry": cfg.retry,
                         "uv_sync_args": cfg.uv_sync_args,
+                        "outputs": cfg.outputs,
                         "sequence": cfg.sequence,
                         "packed_files": packed_files,
                     },
