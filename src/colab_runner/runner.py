@@ -184,39 +184,19 @@ def _render_remote_payload(
 
     return f"""import os
 import shutil
+import signal
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 
 os.environ["MPLBACKEND"] = "Agg"
 
+timeout = {cfg.timeout!r}
+deadline = (time.monotonic() + timeout) if timeout > 0 else None
+
 root = Path({remote_root!r})
-root.mkdir(parents=True, exist_ok=True)
-for child in list(root.iterdir()):
-    if child.name == ".venv":
-        continue
-    if child.is_dir():
-        shutil.rmtree(child)
-    else:
-        child.unlink()
-
-with tarfile.open({remote_tar!r}) as archive:
-    archive.extractall(root, filter="data")
-
-subprocess.run(
-    ["uv", "sync", *{cfg.uv_sync_args!r}],
-    cwd=root,
-    check=True,
-)
-
 outputs = {cfg.outputs!r}
-for rel_out in outputs:
-    out_path = root / rel_out
-    if out_path.suffix:
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        out_path.mkdir(parents=True, exist_ok=True)
-
 stages = {cfg.sequence!r}
 staging = Path({staging_dir!r})
 if staging.exists():
@@ -224,37 +204,100 @@ if staging.exists():
 staging.mkdir(parents=True, exist_ok=True)
 log_path = staging / "run.log"
 
-def run_scripts(targets, log):
-    runs = []
-    results = {{}}
-    try:
-        for target in targets:
-            print(f"Starting {{target}}", file=log, flush=True)
-            process = subprocess.Popen(
-                ["uv", "run", "--no-sync", "python", "-u", str(root / target)],
-                cwd=root,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
-            runs.append((target, process))
-    finally:
-        for target, process in runs:
-            results[target] = process.wait()
-            message = f"{{target}} exit code: {{results[target]}}"
-            print(message, file=log, flush=True)
-            print(message, flush=True)
-    return results
+def terminate_procs(procs, grace=5.0):
+    active = [p for p in procs if p.poll() is None]
+    if not active:
+        return
+    for p in active:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    wait_until = time.monotonic() + grace
+    while time.monotonic() < wait_until and any(p.poll() is None for p in active):
+        time.sleep(0.1)
+    for p in active:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for p in active:
+        p.wait()
 
-failed = []
 try:
     with open(log_path, "w", encoding="utf-8") as log:
-        for stage in stages:
-            results = run_scripts(stage, log)
-            failed.extend(target for target, code in results.items() if code != 0)
+        def emit(msg):
+            print(msg, file=log, flush=True)
+            print(msg, flush=True)
+
+        def run_stage(items):
+            runs = []
+            results = {{}}
+            timed_out = False
+            try:
+                for label, cmd in items:
+                    emit(f"Starting {{label}}")
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=root,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+                    runs.append((label, proc))
+
+                while True:
+                    for label, proc in runs:
+                        if label not in results and proc.poll() is not None:
+                            results[label] = proc.returncode
+                            emit(f"{{label}} exit code: {{proc.returncode}}")
+                    if len(results) == len(runs):
+                        break
+                    if deadline is not None and time.monotonic() >= deadline:
+                        timed_out = True
+                        emit(f"Timeout ({{timeout}}s) reached. Terminating running processes...")
+                        break
+                    time.sleep(0.2)
+            finally:
+                terminate_procs([p for _, p in runs])
+                for label, proc in runs:
+                    if label not in results:
+                        results[label] = proc.wait()
+                        emit(f"{{label}} exit code: {{results[label]}}")
+
+            if timed_out:
+                raise TimeoutError(f"Experiment timed out after {{timeout}}s")
+            failed = [label for label, code in results.items() if code != 0]
             if failed:
-                break
-        status_msg = f"Failed scripts: {{failed}}" if failed else "All scripts completed successfully."
-        print(status_msg, file=log, flush=True)
+                emit(f"Failed: {{failed}}")
+                raise RuntimeError(f"Experiment failed: {{failed}}")
+
+        root.mkdir(parents=True, exist_ok=True)
+        for child in list(root.iterdir()):
+            if child.name == ".venv":
+                continue
+            if child.is_dir():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+
+        with tarfile.open({remote_tar!r}) as archive:
+            archive.extractall(root, filter="data")
+
+        for rel_out in outputs:
+            out_path = root / rel_out
+            if out_path.suffix:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                out_path.mkdir(parents=True, exist_ok=True)
+
+        run_stage([("uv sync", ["uv", "sync", *{cfg.uv_sync_args!r}])])
+        for stage in stages:
+            run_stage([
+                (t, ["uv", "run", "--no-sync", "python", "-u", str(root / t)])
+                for t in stage
+            ])
+        emit("All scripts completed successfully.")
 finally:
     archive_name = {archive_name!r}
     archive_path = Path(f"/content/{{archive_name}}.tar.gz")
@@ -265,9 +308,6 @@ finally:
             out_path = root / rel_out
             if out_path.exists():
                 archive.add(out_path, arcname=f"{{archive_name}}/{{rel_out}}")
-
-if failed:
-    raise RuntimeError(f"Experiment failed: {{failed}}")
 """
 
 
@@ -310,54 +350,60 @@ def run_experiment(cfg: RunnerConfig, dry_run: bool = False) -> int:
             project_root=cfg.project_root,
         )
 
-        remote_tar_rel = f"content/{cfg.project_slug}.tar.gz"
-        subprocess.run(
-            [colab, "upload", "-s", cfg.session, str(local_tar), remote_tar_rel],
-            check=True,
-        )
-
-    notify_discord(f"👨‍🍳 [{cfg.session}] Let's cook!", project_root=cfg.project_root)
-
-    payload = _render_remote_payload(cfg, remote_tar_rel=remote_tar_rel, run_id=run_id)
-    exec_proc = subprocess.run(
-        [colab, "exec", "-s", cfg.session, "--timeout", str(cfg.timeout)],
-        input=payload,
-        text=True,
-    )
-    run_ok = exec_proc.returncode == 0
-
-    results_dir = cfg.project_root / "results"
-    results_dir.mkdir(parents=True, exist_ok=True)
-    archive_filename = f"{cfg.session}-{run_id}.tar.gz"
-    local_result_tar = results_dir / archive_filename
-
-    dl_proc = subprocess.run(
-        [
-            colab,
-            "download",
-            "-s",
-            cfg.session,
-            f"/content/{archive_filename}",
-            str(local_result_tar),
-        ]
-    )
-    if dl_proc.returncode != 0 or not local_result_tar.is_file():
         run_ok = False
-    else:
         try:
-            with tarfile.open(local_result_tar, "r:gz") as tar:
-                tar.getnames()
-        except tarfile.TarError:
-            run_ok = False
+            remote_tar_rel = f"content/{cfg.project_slug}.tar.gz"
+            upload_ok = (
+                subprocess.call(
+                    [colab, "upload", "-s", cfg.session, str(local_tar), remote_tar_rel]
+                )
+                == 0
+            )
+            local_tar.unlink(missing_ok=True)
+            if upload_ok:
+                notify_discord(
+                    f"👨‍🍳 [{cfg.session}] Let's cook!", project_root=cfg.project_root
+                )
+
+                payload = _render_remote_payload(
+                    cfg, remote_tar_rel=remote_tar_rel, run_id=run_id
+                )
+                exec_timeout = cfg.timeout + 600 if cfg.timeout > 0 else 0
+                exec_proc = subprocess.run(
+                    [colab, "exec", "-s", cfg.session, "--timeout", str(exec_timeout)],
+                    input=payload,
+                    text=True,
+                )
+
+                results_dir = cfg.project_root / "results"
+                results_dir.mkdir(parents=True, exist_ok=True)
+                archive_filename = f"{cfg.session}-{run_id}.tar.gz"
+                local_result_tar = results_dir / archive_filename
+
+                dl_ok = (
+                    subprocess.call(
+                        [
+                            colab,
+                            "download",
+                            "-s",
+                            cfg.session,
+                            f"/content/{archive_filename}",
+                            str(local_result_tar),
+                        ]
+                    )
+                    == 0
+                    and local_result_tar.is_file()
+                )
+                run_ok = exec_proc.returncode == 0 and dl_ok
+        finally:
+            stop_session(cfg.session)
 
     if run_ok:
-        stop_session(cfg.session)
         notify_discord(
             f"🍲 [{cfg.session}] Experiments served.", project_root=cfg.project_root
         )
         return 0
 
-    print("Experiment failed. Session preserved for debugging.", flush=True)
     notify_discord(
         f"🔥 [{cfg.session}] Something's burning.", project_root=cfg.project_root
     )
