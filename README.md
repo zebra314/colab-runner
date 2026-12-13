@@ -6,6 +6,12 @@
 uv add "colab-runner @ git+https://github.com/zebra314/colab-runner.git"
 ```
 
+To update:
+
+```bash
+uv sync -P colab-runner
+```
+
 ## Configuration
 
 Create `colab.toml` in project root:
