@@ -15,6 +15,12 @@ import tomllib
 from .config import RunnerConfig
 from .discord import notify_discord
 
+_POLL_MARKER = "COLAB_RUNNER_POLL:"
+_POLL_INTERVAL = 60.0
+_SHORT_EXEC_TIMEOUT = 30
+_LOCAL_PROC_TIMEOUT = 60
+_DOWNLOAD_RETRY_DELAY = 10.0
+
 
 def _colab_bin() -> str:
     sibling = Path(sys.executable).parent / "colab"
@@ -31,16 +37,26 @@ def _log(msg: str) -> None:
     print(f"[{now}] {msg}", flush=True)
 
 
-def _session_exists(session: str) -> bool:
-    result = subprocess.run(
-        [_colab_bin(), "status", "-s", session],
-        capture_output=True,
-        text=True,
-    )
+def _session_state(session: str) -> str:
+    try:
+        result = subprocess.run(
+            [_colab_bin(), "status", "-s", session],
+            capture_output=True,
+            text=True,
+            timeout=_LOCAL_PROC_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return "unreachable"
     if result.returncode != 0:
-        return False
+        return "unreachable"
     pattern = rf"^\[{re.escape(session)}\] "
-    return any(re.search(pattern, line) for line in result.stdout.splitlines())
+    if any(re.search(pattern, line) for line in result.stdout.splitlines()):
+        return "exists"
+    return "missing"
+
+
+def _session_exists(session: str) -> bool:
+    return _session_state(session) == "exists"
 
 
 def check_sessions() -> int:
@@ -48,7 +64,11 @@ def check_sessions() -> int:
     print("=== Colab Sessions ===", flush=True)
     sessions_proc = subprocess.run([colab, "sessions"], capture_output=True, text=True)
     if sessions_proc.stdout:
-        print(sessions_proc.stdout, end="" if sessions_proc.stdout.endswith("\n") else "\n", flush=True)
+        print(
+            sessions_proc.stdout,
+            end="" if sessions_proc.stdout.endswith("\n") else "\n",
+            flush=True,
+        )
     if sessions_proc.stderr:
         print(sessions_proc.stderr, file=sys.stderr, flush=True)
 
@@ -172,7 +192,7 @@ def build_package_archive(cfg: RunnerConfig, archive_path: Path) -> list[str]:
     return sorted(added_files)
 
 
-def _render_remote_payload(
+def _render_worker_script(
     cfg: RunnerConfig,
     remote_tar_rel: str,
     run_id: str,
@@ -188,6 +208,7 @@ import signal
 import subprocess
 import tarfile
 import time
+import traceback
 from pathlib import Path
 
 os.environ["MPLBACKEND"] = "Agg"
@@ -199,10 +220,11 @@ root = Path({remote_root!r})
 outputs = {cfg.outputs!r}
 stages = {cfg.sequence!r}
 staging = Path({staging_dir!r})
-if staging.exists():
-    shutil.rmtree(staging)
-staging.mkdir(parents=True, exist_ok=True)
 log_path = staging / "run.log"
+events_path = staging / "events.log"
+archive_name = {archive_name!r}
+archive_path = Path(f"/content/{{archive_name}}.tar.gz")
+done_path = Path("/content/done")
 
 def terminate_procs(procs, grace=5.0):
     active = [p for p in procs if p.poll() is None]
@@ -224,11 +246,15 @@ def terminate_procs(procs, grace=5.0):
     for p in active:
         p.wait()
 
+ok = False
 try:
-    with open(log_path, "w", encoding="utf-8") as log:
+    with (
+        open(log_path, "w", encoding="utf-8") as log,
+        open(events_path, "w", encoding="utf-8") as events,
+    ):
         def emit(msg):
             print(msg, file=log, flush=True)
-            print(msg, flush=True)
+            print(msg, file=events, flush=True)
 
         def run_stage(items):
             runs = []
@@ -298,9 +324,11 @@ try:
                 for t in stage
             ])
         emit("All scripts completed successfully.")
+        ok = True
+except BaseException:
+    with open(log_path, "a", encoding="utf-8") as log:
+        traceback.print_exc(file=log)
 finally:
-    archive_name = {archive_name!r}
-    archive_path = Path(f"/content/{{archive_name}}.tar.gz")
     with tarfile.open(archive_path, "w:gz") as archive:
         if log_path.is_file():
             archive.add(log_path, arcname=f"{{archive_name}}/run.log")
@@ -308,7 +336,139 @@ finally:
             out_path = root / rel_out
             if out_path.exists():
                 archive.add(out_path, arcname=f"{{archive_name}}/{{rel_out}}")
+    done_path.write_text("0" if ok else "1", encoding="utf-8")
 """
+
+
+def _render_launch_payload(
+    cfg: RunnerConfig,
+    remote_tar_rel: str,
+    run_id: str,
+) -> str:
+    worker_code = _render_worker_script(
+        cfg, remote_tar_rel=remote_tar_rel, run_id=run_id
+    )
+    return f"""import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+staging = Path("/content/_colab_runner_results")
+if staging.exists():
+    shutil.rmtree(staging)
+staging.mkdir(parents=True, exist_ok=True)
+Path("/content/done").unlink(missing_ok=True)
+
+worker_path = staging / "worker.py"
+worker_path.write_text({worker_code!r}, encoding="utf-8")
+
+subprocess.Popen(
+    [sys.executable, "-u", str(worker_path)],
+    cwd="/content",
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+)
+"""
+
+
+def _render_poll_payload(offset: int) -> str:
+    return f"""import json
+from pathlib import Path
+
+offset = {offset!r}
+events_path = Path("/content/_colab_runner_results/events.log")
+done_path = Path("/content/done")
+
+done = done_path.read_text(encoding="utf-8").strip() if done_path.is_file() else None
+events_text = ""
+if events_path.is_file():
+    raw = events_path.read_bytes()
+    if offset < len(raw):
+        events_text = raw[offset:].decode("utf-8", errors="replace")
+        offset = len(raw)
+
+print({_POLL_MARKER!r} + json.dumps({{"offset": offset, "events": events_text, "done": done}}), flush=True)
+"""
+
+
+def _poll_until_done(colab: str, session: str) -> tuple[bool, bool]:
+    cmd = [colab, "exec", "-s", session, "--timeout", str(_SHORT_EXEC_TIMEOUT)]
+    offset = 0
+    consecutive_failures = 0
+    first_check = True
+
+    while True:
+        poll_interval = float(_POLL_INTERVAL)
+        time.sleep(min(2.0, poll_interval) if first_check else poll_interval)
+        first_check = False
+
+        poll_data = None
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=_render_poll_payload(offset),
+                capture_output=True,
+                text=True,
+                timeout=_LOCAL_PROC_TIMEOUT,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if line.startswith(_POLL_MARKER):
+                        poll_data = json.loads(line[len(_POLL_MARKER) :])
+                        break
+        except (subprocess.TimeoutExpired, ValueError):
+            poll_data = None
+
+        if poll_data is None:
+            consecutive_failures += 1
+            if consecutive_failures >= 3 and _session_state(session) == "missing":
+                _log(f"Session '{session}' no longer exists on Colab.")
+                return False, False
+            _log(
+                f"Poll check failed (attempt {consecutive_failures}), "
+                f"retrying in {poll_interval:.0f}s..."
+            )
+            continue
+
+        consecutive_failures = 0
+        offset = int(poll_data.get("offset", offset))
+        events_text = poll_data.get("events", "")
+        if events_text:
+            print(
+                events_text,
+                end="" if events_text.endswith("\n") else "\n",
+                flush=True,
+            )
+
+        done = poll_data.get("done")
+        if done is not None:
+            return done == "0", True
+
+
+def _download_results(
+    colab: str,
+    session: str,
+    remote_archive: str,
+    local_result_tar: Path,
+    retries: int = 3,
+) -> bool:
+    cmd = [colab, "download", "-s", session, remote_archive, str(local_result_tar)]
+    for attempt in range(1, retries + 1):
+        local_result_tar.unlink(missing_ok=True)
+        if subprocess.call(cmd) == 0 and local_result_tar.is_file():
+            return True
+        if attempt < retries:
+            delay = float(_DOWNLOAD_RETRY_DELAY)
+            _log(
+                f"Download attempt {attempt}/{retries} failed, "
+                f"retrying in {delay:.0f}s..."
+            )
+            time.sleep(delay)
+    local_result_tar.unlink(missing_ok=True)
+    return False
 
 
 def run_experiment(cfg: RunnerConfig, dry_run: bool = False) -> int:
@@ -361,40 +521,42 @@ def run_experiment(cfg: RunnerConfig, dry_run: bool = False) -> int:
             )
             local_tar.unlink(missing_ok=True)
             if upload_ok:
-                notify_discord(
-                    f"👨‍🍳 [{cfg.session}] Let's cook!", project_root=cfg.project_root
-                )
-
-                payload = _render_remote_payload(
-                    cfg, remote_tar_rel=remote_tar_rel, run_id=run_id
-                )
-                exec_timeout = cfg.timeout + 600 if cfg.timeout > 0 else 0
-                exec_proc = subprocess.run(
-                    [colab, "exec", "-s", cfg.session, "--timeout", str(exec_timeout)],
-                    input=payload,
+                launch_proc = subprocess.run(
+                    [
+                        colab,
+                        "exec",
+                        "-s",
+                        cfg.session,
+                        "--timeout",
+                        str(_SHORT_EXEC_TIMEOUT),
+                    ],
+                    input=_render_launch_payload(
+                        cfg, remote_tar_rel=remote_tar_rel, run_id=run_id
+                    ),
                     text=True,
+                    timeout=_LOCAL_PROC_TIMEOUT,
                 )
-
-                results_dir = cfg.project_root / "results"
-                results_dir.mkdir(parents=True, exist_ok=True)
-                archive_filename = f"{cfg.session}-{run_id}.tar.gz"
-                local_result_tar = results_dir / archive_filename
-
-                dl_ok = (
-                    subprocess.call(
-                        [
-                            colab,
-                            "download",
-                            "-s",
-                            cfg.session,
-                            f"/content/{archive_filename}",
-                            str(local_result_tar),
-                        ]
+                if launch_proc.returncode == 0:
+                    notify_discord(
+                        f"👨‍🍳 [{cfg.session}] Let's cook!",
+                        project_root=cfg.project_root,
                     )
-                    == 0
-                    and local_result_tar.is_file()
-                )
-                run_ok = exec_proc.returncode == 0 and dl_ok
+                    remote_ok, ready_to_download = _poll_until_done(
+                        colab, cfg.session
+                    )
+                    dl_ok = False
+                    if ready_to_download:
+                        results_dir = cfg.project_root / "results"
+                        results_dir.mkdir(parents=True, exist_ok=True)
+                        archive_filename = f"{cfg.session}-{run_id}.tar.gz"
+                        local_result_tar = results_dir / archive_filename
+                        dl_ok = _download_results(
+                            colab,
+                            cfg.session,
+                            remote_archive=f"/content/{archive_filename}",
+                            local_result_tar=local_result_tar,
+                        )
+                    run_ok = remote_ok and dl_ok
         finally:
             stop_session(cfg.session)
 
