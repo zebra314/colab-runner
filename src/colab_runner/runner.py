@@ -317,7 +317,7 @@ try:
             else:
                 out_path.mkdir(parents=True, exist_ok=True)
 
-        run_stage([("uv sync", ["uv", "sync", *{cfg.uv_sync_args!r}])])
+        run_stage([("uv sync", ["uv", "sync"])])
         for stage in stages:
             run_stage([
                 (t, ["uv", "run", "--no-sync", "python", "-u", str(root / t)])
@@ -492,8 +492,6 @@ def run_experiment(cfg: RunnerConfig, dry_run: bool = False) -> int:
                         "session": cfg.session,
                         "gpu": cfg.gpu,
                         "timeout": cfg.timeout,
-                        "retry": cfg.retry,
-                        "uv_sync_args": cfg.uv_sync_args,
                         "outputs": cfg.outputs,
                         "sequence": cfg.sequence,
                         "packed_files": packed_files,

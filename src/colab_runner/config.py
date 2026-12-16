@@ -32,7 +32,6 @@ ALLOWED_CONFIG_KEYS = frozenset(
         "exclude",
         "outputs",
         "sequence",
-        "uv_sync_args",
     }
 )
 
@@ -50,7 +49,6 @@ class RunnerConfig:
     exclude: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDES))
     outputs: list[str] = field(default_factory=list)
     sequence: list[list[str]] = field(default_factory=list)
-    uv_sync_args: list[str] = field(default_factory=list)
 
 
 def find_project_root(start: Path | None = None) -> Path:
@@ -198,7 +196,6 @@ def load_project_config(
 
     extra_excludes = _normalize_str_list(colab_cfg.get("exclude", []), "exclude")
     exclude = list(dict.fromkeys([*DEFAULT_EXCLUDES, *outputs, *extra_excludes]))
-    uv_sync_args = _normalize_str_list(colab_cfg.get("uv_sync_args", []), "uv_sync_args")
 
     if target_config_path != default_config_path:
         default_session = f"{slug}-{_slugify(target_config_path.stem)}"
@@ -217,5 +214,4 @@ def load_project_config(
         exclude=exclude,
         outputs=outputs,
         sequence=_normalize_sequence(colab_cfg.get("sequence", [])),
-        uv_sync_args=uv_sync_args,
     )
