@@ -1,3 +1,4 @@
+import codecs
 from datetime import datetime
 import fnmatch
 import json
@@ -9,8 +10,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import tomllib
+from typing import Any
 
 from .config import RunnerConfig
 from .discord import notify_discord
@@ -21,8 +24,119 @@ _SHORT_EXEC_TIMEOUT = 30
 _LOCAL_PROC_TIMEOUT = 60
 _DOWNLOAD_RETRY_DELAY = 10.0
 
+_PLAINTEXT_KEYRING_BACKEND = "keyrings.alt.file.PlaintextKeyring"
+_COLAB_KEYRING_SERVICE = "google-colab-cli"
+_COLAB_KEYRING_USER = "oauth_token"
+_KEYRING_PROBE_TIMEOUT = 1.0
+_keyring_configured = False
+
+
+def _ensure_secure_plaintext_keyring(keyring_obj: Any) -> None:
+    file_path = Path(keyring_obj.file_path)
+    file_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        file_path.parent.chmod(0o700)
+    except OSError:
+        pass
+    if not file_path.exists():
+        fd = os.open(file_path, os.O_CREAT | os.O_WRONLY, 0o600)
+        os.close(fd)
+    else:
+        try:
+            file_path.chmod(0o600)
+        except OSError:
+            pass
+
+
+def _use_plaintext_keyring(keyring_obj: Any) -> None:
+    try:
+        _ensure_secure_plaintext_keyring(keyring_obj)
+    except Exception:
+        pass
+    os.environ["PYTHON_KEYRING_BACKEND"] = _PLAINTEXT_KEYRING_BACKEND
+
+
+def _probe_linux_keyring_unlocked() -> bool:
+    from contextlib import closing
+    import keyring
+    from keyring.backends.fail import Keyring as FailKeyring
+    from keyrings.alt.file import PlaintextKeyring
+
+    backend = keyring.get_keyring()
+    backends = list(getattr(backend, "backends", (backend,)))
+    if not backends:
+        return False
+
+    primary = backends[0]
+    if isinstance(primary, (FailKeyring, PlaintextKeyring)):
+        return False
+    if type(primary).__module__.startswith("keyrings.alt"):
+        return False
+
+    if type(primary).__module__.startswith("keyring.backends.SecretService"):
+        import secretstorage
+
+        with closing(secretstorage.dbus_init()) as conn:
+            collection = secretstorage.Collection(conn)
+            if collection.is_locked():
+                return False
+
+    return True
+
+
+def _is_linux_keyring_unlocked() -> bool:
+    result = [False]
+
+    def _worker() -> None:
+        try:
+            result[0] = _probe_linux_keyring_unlocked()
+        except Exception:
+            result[0] = False
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    thread.join(timeout=_KEYRING_PROBE_TIMEOUT)
+    if thread.is_alive():
+        return False
+    return result[0]
+
+
+def _configure_keyring_env() -> None:
+    global _keyring_configured
+    if _keyring_configured:
+        return
+    _keyring_configured = True
+
+    if os.environ.get("PYTHON_KEYRING_BACKEND"):
+        return
+    if not sys.platform.startswith("linux"):
+        return
+
+    try:
+        from keyrings.alt.file import PlaintextKeyring
+    except ImportError:
+        return
+
+    try:
+        plaintext_kr = PlaintextKeyring()
+    except Exception:
+        return
+
+    try:
+        if plaintext_kr.get_password(_COLAB_KEYRING_SERVICE, _COLAB_KEYRING_USER):
+            _use_plaintext_keyring(plaintext_kr)
+            return
+    except Exception:
+        pass
+
+    is_ssh = any(os.environ.get(k) for k in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"))
+    has_display = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+    if is_ssh or not has_display or not _is_linux_keyring_unlocked():
+        _use_plaintext_keyring(plaintext_kr)
+
 
 def _colab_bin() -> str:
+    _configure_keyring_env()
     sibling = Path(sys.executable).parent / "colab"
     if sibling.is_file():
         return str(sibling)
@@ -41,6 +155,7 @@ def _session_state(session: str) -> str:
     try:
         result = subprocess.run(
             [_colab_bin(), "status", "-s", session],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=_LOCAL_PROC_TIMEOUT,
@@ -62,19 +177,34 @@ def _session_exists(session: str) -> bool:
 def check_sessions() -> int:
     colab = _colab_bin()
     print("=== Colab Sessions ===", flush=True)
-    sessions_proc = subprocess.run([colab, "sessions"], capture_output=True, text=True)
-    if sessions_proc.stdout:
-        print(
-            sessions_proc.stdout,
-            end="" if sessions_proc.stdout.endswith("\n") else "\n",
-            flush=True,
-        )
-    if sessions_proc.stderr:
-        print(sessions_proc.stderr, file=sys.stderr, flush=True)
+    stdout_chunks: list[str] = []
+    with subprocess.Popen(
+        [colab, "sessions"],
+        stdout=subprocess.PIPE,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    ) as sessions_proc:
+        assert sessions_proc.stdout is not None
+        fd = sessions_proc.stdout.fileno()
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while True:
+            chunk = os.read(fd, 1024)
+            if not chunk:
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    stdout_chunks.append(tail)
+                    print(tail, end="", flush=True)
+                break
+            text = decoder.decode(chunk)
+            if text:
+                stdout_chunks.append(text)
+                print(text, end="", flush=True)
+    sessions_stdout = "".join(stdout_chunks)
+    if sessions_stdout and not sessions_stdout.endswith("\n"):
+        print(flush=True)
 
     if any(
         re.search(r"^\[\?\] [^ ]+ \| Hardware:", line)
-        for line in sessions_proc.stdout.splitlines()
+        for line in sessions_stdout.splitlines()
     ):
         print("\nWARNING: Orphan session detected!", flush=True)
 

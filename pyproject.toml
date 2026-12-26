@@ -7,9 +7,10 @@ name = "colab-runner"
 version = "0.1.0"
 description = "Package, execute, and monitor uv Python experiments on Google Colab"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "google-colab-cli",
+    "keyrings.alt",
     "python-dotenv",
     "requests",
 ]
